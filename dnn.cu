@@ -12,6 +12,7 @@
         } \
     } while (0) \
 
+//Forward Algorithms
 __global__ void forwardPass(const float* in, const float* weights, const float* biases, float* nodes,
                               int size, int num_inputs, int num_outputs) {
     int row = blockIdx.y * blockDim.y + threadIdx.y;
@@ -34,7 +35,64 @@ __global__ void forward_sigmoid(const float* nodes, float* activations, int size
     }
 }
 
+//Gradient Algorithms
+__global__ void gradientWeights(const float* X, const float* device_nodes, float* device_weights, 
+int num_train, int in_dim, int out_dim) {
+    int row = blockIdx.y * blockDim.y + threadIdx.y;
+    int column = blockIdx.x * blockDim.x + threadIdx.x;
 
+    if (row < in_dim && column < out_dim) {
+        float sum = 0.0f;
+        
+        for (int i = 0; i < num_train; ++i) {
+            sum += X[i * in_dim + row] * device_nodes[i * out_dim + column];
+        }
+
+        device_weights[row * out_dim + column] = sum;
+    }
+}
+
+__global__ void gradientBiases(const float* device_nodes, const float* device_biases, 
+int num_train, int out_dim) {
+    int column = blockIdx.x * blockDim.x + threadIdx.x;
+    
+    if (column < out_dim) {
+        float sum = 0.0f;
+        for (int i = 0; i < num_train; ++i) {
+            sum += device_nodes[i * out_dim + column];
+        }
+    }
+
+    device_biases[column] = sum;
+}
+
+__global__ void gradientgradientActivations(const float* device_nodes, const float* weights, float* device_activations,
+int num_train, int in_dim, int out_dim) {
+    int row = blockIdx.y * blockDim.y + threadIdx.y;
+    int column = blockIdx.x * blockDim.x + threadIdx.x;
+
+    if (row < num_train ** column < in_dim) {
+        float sum = 0.0f;
+        
+        for (int i = 0; i < out_dim; ++i) {
+            sum += device_nodes[row * out_dim + i] * weights[row * out_dim + i];
+        }
+
+        device_activations[row * in_dim + column] = sum;
+    }
+}
+
+__global__ void gradientSigmoids(const float* device_activations, const float* nodes, float* device_nodes, int dim) {
+    int index = blockIdx.x * blockDim.x + threadIdx.x;
+    
+    if (index < dim) {
+        if (nodes[index] > 0.0f) {
+            device_activations[index] = 0.0f;
+        } else {
+            nodes[index] = 0.0f;
+        }
+    }
+}
 int main() {
     // Define constants.
         const int in_dim = 3;
@@ -121,12 +179,16 @@ int main() {
             }
         
         // Port actions to the GPU.
-            // Initialize unique variables.
+            // Initialize device variables.
             float *device_X, *device_Y;
             float *device_weights_1, *device_biases_1, *device_activations_1;
             float *device_weights_2, *device_biases_2, *device_activations_2;
             float *device_weights_3, *device_biases_3, *device_activations_3;
             float *device_nodes_1, *device_nodes_2, *device_nodes_3; // Nodes only exist on the GPU.
+            
+            float *gradient_activations_1, *gradient_nodes_1, *gradient_weights_1, *gradient_biases_1;
+            float *gradient_activations_2, *gradient_nodes_2, *gradient_weights_2, *gradient_biases_2;
+            float *gradient_activations_3, *gradient_nodes_3, *gradient_weights_3, *gradient_biases_3;
         
             // // // Allocate device (GPU) memory.
             checkCall(cudaMalloc(&device_X, num_train * in_dim * sizeof(float)));
@@ -145,6 +207,23 @@ int main() {
             checkCall(cudaMalloc(&device_weights_3, out_dim * hidden_dim * sizeof(float)));
             checkCall(cudaMalloc(&device_biases_3, out_dim * sizeof(float)));
             checkCall(cudaMalloc(&device_nodes_3, out_dim * hidden_dim * sizeof(float)));
+            
+            // Gradient Layer 1
+            checkCall(cudaMalloc(&gradient_nodes_1, num_train * hidden_dim * sizeof(float)));
+            checkCall(cudaMalloc(&gradient_weights_1, out_dim * hidden_dim * sizeof(float)));
+            checkCall(cudaMalloc(&gradient_biases_1, out_dim * sizeof(float)));
+
+            // Gradient Layer 2
+            checkCall(cudaMalloc(gradient_activations_2, num_train * hidden_dim * sizeof(float)));
+            checkCall(cudaMalloc(gradient_nodes_2, num_train * hidden_dim * sizeof(float)));
+            checkCall(cudaMalloc(gradient_weights_2, out_dim * hidden_dim * sizeof(float)));
+            checkCall(cudaMalloc(gradient_biases_2, out_dim * sizeof(float)));
+
+            // Gradient Layer 3
+            checkCall(cudaMalloc(gradient_activations_3, num_train * hidden_dim * sizeof(float)));
+            checkCall(cudaMalloc(gradient_nodes_3, num_train * hidden_dim * sizeof(float)));
+            checkCall(cudaMalloc(gradient_weights_3, out_dim * hidden_dim * sizeof(float)));
+            checkCall(cudaMalloc(gradient_biases_3, out_dim * sizeof(float)));
             
             cudaDeviceSynchronize();
 
@@ -171,21 +250,49 @@ int main() {
             dim3 grid_weights_1(((hidden_dim + 7) / (8)), ((in_dim + 7) / (8)));
             dim3 grid_nodes_2(((hidden_dim + 7) / (8)), ((num_train + 7) / (8)));
             dim3 grid_weights_2(((hidden_dim + 7) / (8)), ((in_dim + 7) / (8)));
+            dim3 grid_nodes_3(((hidden_dim + 7) / (8)), ((num_train + 7) / (8)));
+            dim3 grid_weights_3(((hidden_dim + 7) / (8)), ((in_dim + 7) / (8)));
 
             int num_threads = 64;
             int hidden_blocks = (num_train * hidden_dim + num_threads - 1) / num_threads;
 
+            int gradient_weights_1_size = in_dim * hidden_dim;
+            int gradient_weights_2_size = hidden_dim * hidden_dim;
+            int gradient_weights_3_size = hidden_dim * out_dim;
+            int gradient_weights_1 = (gradient_weights_1_size + num_threads - 1) / num_threads;
+            int gradient_biases_1 = (hidden_dim + num_threads - 1) / num_threads;
+            int gradient_weights_2 = (gradient_weights_2_size + num_threads - 1) / num_threads;
+            int gradient_biases_2 = (hidden_dim + num_threads - 1) / num_threads;
+            int gradient_weights_3 = (gradient_weights_3_size + num_threads - 1) / num_threads;
+            int gradient_biases_3 = (out_dim + num_threads - 1) / num_threads;
+
+            // Process forward pass.
             forwardPass<<<grid_nodes_1, block2D>>>(device_X, device_weights_1, device_biases_1, device_nodes_1, num_train, in_dim, hidden_dim);
             forward_sigmoid<<<hidden_blocks, num_threads>>>(device_nodes_1, device_activations_1, num_train);
-            
             forwardPass<<<grid_nodes_2, block2D>>>(device_activations_1, device_weights_2, device_biases_2, device_nodes_2, num_train, hidden_dim, hidden_dim);
             forward_sigmoid<<<hidden_blocks, num_threads>>>(device_nodes_2, device_activations_2, num_train);
-            
             forwardPass<<<grid_nodes_2, block2D>>>(device_activations_2, device_weights_3, device_biases_3, device_nodes_3, num_train, hidden_dim, out_dim);
             
-            //Pull activation data to verify data flow.
+            // Process Gradients
+            // Layer 1
+                gradientWeights<<<grid_weights_1, block2D>>>(device_X, gradient_nodes_1, gradient_weights_1, num_train, in_dim, out_dim);
+                gradientBiases<<<gradient_weights_1, num_threads>>>(gradient_nodes_1, gradient_biases_1, num_train, hidden_dim);
+                gradientSigmoids<<<hidden_blocks, num_threads>>>(gradient_activations_1, device_nodes_1, gradient_nodes_1, num_train * hidden_dim);
+
+            // Layer 2
+                gradientWeights<<<grid_weights_2, block2D>>>(device_activations_1, gradient_nodes_2, gradient_weights_2, num_train, hidden_dim, out_dim);
+                gradientBiases<<<gradient_weights_1, num_threads>>>(gradient_nodes_2, gradient_biases_2, num_train, out_dim);
+                gradientSigmoids<<<hidden_blocks, num_threads>>>(gradient_activations_2, device_nodes_2, gradient_nodes_2, num_train * hidden_dim);
+                // gradientActivations<<< , num_threads>>>();
+            
+            // Layer 3
+                gradientWeights<<<grid_weights_3, block2D>>>();
+                gradientBiases<<< , num_threads>>>();
+                gradientActivations<<< , num_threads>>>();
+
+            //Pull gradient data to verify data flow.
             std::vector<float> loc(num_train);
-            checkCall(cudaMemcpy(loc.data(), device_activations_2, num_train * sizeof(float), cudaMemcpyDeviceToHost));
+            checkCall(cudaMemcpy(loc.data(), gradient_activations_3, num_train * hidden_dim * sizeof(float), cudaMemcpyDeviceToHost));
 
             cudaDeviceSynchronize();
 
