@@ -3,7 +3,6 @@
 #include <iostream>
 
 
-// =
 #define checkCall(call) \
     do { \
         cudaError_t error = call; \
@@ -13,15 +12,39 @@
         } \
     } while (0) \
 
+__global__ void forwardPass(const float* in, const float* weights, const float* biases, float* nodes,
+                              int size, int num_inputs, int num_outputs) {
+    int row = blockIdx.y * blockDim.y + threadIdx.y;
+    int column = blockIdx.x * blockDim.x + threadIdx.x;
+
+    if (row < size && column < num_outputs) {
+        float sum = biases[column];
+        for (int i = 0; i < num_inputs; ++i) {
+            sum += in[row * num_inputs + i] * weights[i * num_outputs + column];
+        }
+        nodes[row * num_outputs + column] = sum;
+    }
+}
+
+__global__ void forward_sigmoid(const float* nodes, float* activations, int size) {
+    int index = blockIdx.x * blockDim.x + threadIdx.x;
+    if (index < size) {
+        // activations[index] = fmaxf(0.0f, nodes[index]);
+        activations[index] = (1.0f) / (1.0f + expf(-nodes[index]));
+    }
+}
+
 
 int main() {
     // Define constants.
         const int in_dim = 3;
         const int out_dim = 1;
-        const int num_train = 27;
-        const int num_test = 3;
-        const int num_data = num_train + num_test;
-        const int num_hidden_layer = 16;
+        const int hidden_dim = 16;
+
+        // Adjust number of training instances to better map to the grid I'm making.
+        const int num_train = 128;
+        const int num_test = 16;
+        
 
     // Generate training and test data randomly.
         // Initalize vectors.
@@ -53,30 +76,30 @@ int main() {
     // Define weight and bias values for each of five layers.
         //Layer One - Input
             // Define vectors.
-            std::vector<float> weightsOne(in_dim * num_hidden_layer);
-            std::vector<float> biasOne(num_hidden_layer, 0.0f);
+            std::vector<float> weightsOne(in_dim * hidden_dim);
+            std::vector<float> biasOne(hidden_dim, 0.0f);
             
             //Fill vectors.
-            for (int i = 0; i < (in_dim * num_hidden_layer); ++i) {
+            for (int i = 0; i < (in_dim * hidden_dim); ++i) {
                 // Fill weights.
                 weightsOne[i] = ((float)rand() / RAND_MAX) * 4.0f - 2.0; // [-2, 2]
             }
-            for (int i = 0; i < (num_hidden_layer); i++) {
+            for (int i = 0; i < (hidden_dim); i++) {
                 // Fill bias values.
                 biasOne[i] = ((float)rand() / RAND_MAX) * 2.0f - 1.0; // [-1, 1]
             }
         
         //Layer Two - Internal Layer
             // Define vectors.
-            std::vector<float> weightsTwo(num_hidden_layer * num_hidden_layer);
-            std::vector<float> biasTwo(num_hidden_layer, 0.0f);
+            std::vector<float> weightsTwo(hidden_dim * hidden_dim);
+            std::vector<float> biasTwo(hidden_dim, 0.0f);
             
             //Fill vectors.
-            for (int i = 0; i < (num_hidden_layer * num_hidden_layer); ++i) {
+            for (int i = 0; i < (hidden_dim * hidden_dim); ++i) {
                 // Fill weights.
                 weightsTwo[i] = ((float)rand() / RAND_MAX) * 4.0f - 2.0; // [-2, 2]
             }
-            for (int i = 0; i < (num_hidden_layer); ++i) {
+            for (int i = 0; i < (hidden_dim); ++i) {
                 // Fill bias values.
                 biasTwo[i] = ((float)rand() / RAND_MAX) * 2.0f - 1.0; // [-1, 1]
             }
@@ -84,11 +107,11 @@ int main() {
 
         //Layer Three - Output
             // Define vectors.
-            std::vector<float> weightsThree(out_dim * num_hidden_layer);
+            std::vector<float> weightsThree(out_dim * hidden_dim);
             std::vector<float> biasThree(out_dim, 0.0f);
             
             //Fill vectors.
-            for (int i = 0; i < (out_dim * num_hidden_layer); ++i) {
+            for (int i = 0; i < (out_dim * hidden_dim); ++i) {
                 // Fill weights.
                 weightsThree[i] = ((float)rand() / RAND_MAX) * 4.0f - 2.0; // [-2, 2]
             }
@@ -97,34 +120,35 @@ int main() {
                 biasThree[i] = ((float)rand() / RAND_MAX) * 2.0f - 1.0; // [-1, 1]
             }
         
-
         // Port actions to the GPU.
             // Initialize unique variables.
             float *device_X, *device_Y;
-            float *device_weights_1, *device_biases_1;
-            float *device_weights_2, *device_biases_2;
-            float *device_weights_3, *device_biases_3;
+            float *device_weights_1, *device_biases_1, *device_activations_1;
+            float *device_weights_2, *device_biases_2, *device_activations_2;
+            float *device_weights_3, *device_biases_3, *device_activations_3;
             float *device_nodes_1, *device_nodes_2, *device_nodes_3; // Nodes only exist on the GPU.
         
             // // // Allocate device (GPU) memory.
             checkCall(cudaMalloc(&device_X, num_train * in_dim * sizeof(float)));
             checkCall(cudaMalloc(&device_Y, num_train * out_dim * sizeof(float)));
 
-            checkCall(cudaMalloc(&device_weights_1, in_dim * num_hidden_layer * sizeof(float)));
-            checkCall(cudaMalloc(&device_biases_1, num_hidden_layer * sizeof(float)));
-            checkCall(cudaMalloc(&device_nodes_1, num_train * num_hidden_layer * sizeof(float)));
+            checkCall(cudaMalloc(&device_weights_1, in_dim * hidden_dim * sizeof(float)));
+            checkCall(cudaMalloc(&device_biases_1, hidden_dim * sizeof(float)));
+            checkCall(cudaMalloc(&device_nodes_1, num_train * hidden_dim * sizeof(float)));
+            checkCall(cudaMalloc(&device_activations_1, num_train * hidden_dim * sizeof(float)));
+
+            checkCall(cudaMalloc(&device_weights_2, hidden_dim * hidden_dim * sizeof(float)));
+            checkCall(cudaMalloc(&device_biases_2, hidden_dim * sizeof(float)));
+            checkCall(cudaMalloc(&device_nodes_2, num_train * hidden_dim * sizeof(float)));
+            checkCall(cudaMalloc(&device_activations_2, num_train * hidden_dim * sizeof(float)));
             
-            checkCall(cudaMalloc(&device_weights_2, num_hidden_layer * num_hidden_layer * sizeof(float)));
-            checkCall(cudaMalloc(&device_biases_2, num_hidden_layer * sizeof(float)));
-            checkCall(cudaMalloc(&device_nodes_2, num_train * num_hidden_layer * sizeof(float)));
-            
-            checkCall(cudaMalloc(&device_weights_3, out_dim * num_hidden_layer * sizeof(float)));
+            checkCall(cudaMalloc(&device_weights_3, out_dim * hidden_dim * sizeof(float)));
             checkCall(cudaMalloc(&device_biases_3, out_dim * sizeof(float)));
-            checkCall(cudaMalloc(&device_nodes_3, out_dim * num_hidden_layer * sizeof(float)));
+            checkCall(cudaMalloc(&device_nodes_3, out_dim * hidden_dim * sizeof(float)));
             
             cudaDeviceSynchronize();
 
-            // Copy local data to device. - Nodes not included.
+            // Copy local data to device. - Nodes and activations not included.
             checkCall(cudaMemcpy(device_X, train_data_X.data(), train_data_X.size() * sizeof(float), cudaMemcpyHostToDevice));
             checkCall(cudaMemcpy(device_Y, train_data_Y.data(), train_data_Y.size() * sizeof(float), cudaMemcpyHostToDevice));
 
@@ -139,9 +163,30 @@ int main() {
             
             cudaDeviceSynchronize();
             
-            // Pull device data to local memory.
-            std::vector<float> loc(out_dim * num_hidden_layer);
-            checkCall(cudaMemcpy(loc.data(), device_weights_1, weightsOne.size() * sizeof(float), cudaMemcpyDeviceToHost));
+            // Design grid and blocks for parallelization.
+            // We will use this structure to implement data 
+            // modification during training.
+            dim3 block2D(8, 8);
+            dim3 grid_nodes_1(((hidden_dim + 7) / (8)), ((num_train + 7) / (8)));
+            dim3 grid_weights_1(((hidden_dim + 7) / (8)), ((in_dim + 7) / (8)));
+            dim3 grid_nodes_2(((hidden_dim + 7) / (8)), ((num_train + 7) / (8)));
+            dim3 grid_weights_2(((hidden_dim + 7) / (8)), ((in_dim + 7) / (8)));
+
+            int num_threads = 64;
+            int hidden_blocks = (num_train * hidden_dim + num_threads - 1) / num_threads;
+
+            forwardPass<<<grid_nodes_1, block2D>>>(device_X, device_weights_1, device_biases_1, device_nodes_1, num_train, in_dim, hidden_dim);
+            forward_sigmoid<<<hidden_blocks, num_threads>>>(device_nodes_1, device_activations_1, num_train);
+            
+            forwardPass<<<grid_nodes_2, block2D>>>(device_activations_1, device_weights_2, device_biases_2, device_nodes_2, num_train, hidden_dim, hidden_dim);
+            forward_sigmoid<<<hidden_blocks, num_threads>>>(device_nodes_2, device_activations_2, num_train);
+            
+            forwardPass<<<grid_nodes_2, block2D>>>(device_activations_2, device_weights_3, device_biases_3, device_nodes_3, num_train, hidden_dim, out_dim);
+            
+            //Pull activation data to verify data flow.
+            std::vector<float> loc(num_train);
+            checkCall(cudaMemcpy(loc.data(), device_activations_2, num_train * sizeof(float), cudaMemcpyDeviceToHost));
+
             cudaDeviceSynchronize();
 
             // Free GPU memory.
@@ -157,10 +202,9 @@ int main() {
             cudaFree(device_nodes_2);
             cudaFree(device_nodes_3);
         
-        // Print loc values to verify complete action.
+        // Print Loc Values
         std::cout << "Test:";
         for (int i = 0; i < loc.size(); ++i) {
-            // Fill bias values.
             std::cout << "\n" << (i + 1) << ".\t" << loc[i];
         }
 }
