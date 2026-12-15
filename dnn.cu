@@ -77,7 +77,7 @@ int main() {
             std::vector<float> biasThree(out_dim, 0.0f);
             
             //Fill vectors.
-            for (int i = 0; i < (in_dim * num_hidden_layer); i++) {
+            for (int i = 0; i < (out_dim * num_hidden_layer); i++) {
                 // Fill weights.
                 weightsThree[i] = ((float)rand() / RAND_MAX) * 4.0f - 2.0; // [-2, 2]
             }
